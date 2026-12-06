@@ -51,9 +51,11 @@ pub mod anthropic;
 pub mod groq;
 pub mod openrouter;
 pub mod parakeet_engine;
+pub mod sherpa_engine;
 pub mod state;
 pub mod summary;
 pub mod tray;
+pub mod tts;
 pub mod utils;
 pub mod whisper_engine;
 
@@ -677,6 +679,9 @@ pub fn run() {
                 }
             });
 
+            // Configure sherpa-onnx models directory (SenseVoice ASR + Silero VAD + lazy VITS TTS)
+            sherpa_engine::commands::set_models_directory(&_app.handle());
+
             // Initialize ModelManager for summary engine (async, non-blocking)
             let app_handle_for_model_manager = _app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -789,6 +794,21 @@ pub fn run() {
             parakeet_engine::commands::parakeet_cancel_download,
             parakeet_engine::commands::parakeet_delete_corrupted_model,
             parakeet_engine::commands::open_parakeet_models_folder,
+            // Sherpa-ONNX SenseVoice (HK Cantonese / Mandarin / English) ASR commands
+            sherpa_engine::commands::sherpa_init,
+            sherpa_engine::commands::sherpa_get_available_models,
+            sherpa_engine::commands::sherpa_load_model,
+            sherpa_engine::commands::sherpa_get_current_model,
+            sherpa_engine::commands::sherpa_is_model_loaded,
+            sherpa_engine::commands::sherpa_has_available_models,
+            sherpa_engine::commands::sherpa_validate_model_ready,
+            sherpa_engine::commands::sherpa_transcribe_audio,
+            sherpa_engine::commands::sherpa_get_models_directory,
+            sherpa_engine::commands::open_sherpa_models_folder,
+            // Adaptive Trilingual TTS (Cantonese + Mandarin/English VITS) commands
+            tts::commands::synthesize_summary_audio,
+            tts::commands::get_tts_status,
+            tts::commands::unload_tts_models,
             // Parallel processing commands
             whisper_engine::parallel_commands::initialize_parallel_processor,
             whisper_engine::parallel_commands::start_parallel_processing,

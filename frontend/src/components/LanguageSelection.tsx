@@ -9,12 +9,13 @@ export interface Language {
   name: string;
 }
 
-// ISO 639-1 language codes supported by Whisper
+// ISO 639-1 / 639-3 language codes supported by Whisper & SenseVoice
 const LANGUAGES: Language[] = [
   { code: 'auto', name: 'Auto Detect (Original Language)' },
   { code: 'auto-translate', name: 'Auto Detect (Translate to English)' },
+  { code: 'yue', name: 'Cantonese (廣東話)' },
   { code: 'en', name: 'English' },
-  { code: 'zh', name: 'Chinese' },
+  { code: 'zh', name: 'Chinese (Mandarin / 國語)' },
   { code: 'de', name: 'German' },
   { code: 'es', name: 'Spanish' },
   { code: 'ru', name: 'Russian' },
@@ -114,11 +115,13 @@ const LANGUAGES: Language[] = [
   { code: 'su', name: 'Sundanese' },
 ];
 
+const SENSE_VOICE_LANGUAGE_CODES = new Set(['auto', 'yue', 'zh', 'en', 'ja', 'ko']);
+
 interface LanguageSelectionProps {
   selectedLanguage: string;
   onLanguageChange: (language: string) => void;
   disabled?: boolean;
-  provider?: 'localWhisper' | 'parakeet' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
+  provider?: 'localWhisper' | 'parakeet' | 'sherpaSenseVoice' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
 }
 
 export function LanguageSelection({
@@ -132,9 +135,12 @@ export function LanguageSelection({
 
   // Parakeet only supports auto-detection (doesn't support manual language selection)
   const isParakeet = provider === 'parakeet';
+  const isSenseVoice = provider === 'sherpaSenseVoice';
   const availableLanguages = isParakeet
     ? LANGUAGES.filter(lang => lang.code === 'auto' || lang.code === 'auto-translate')
-    : LANGUAGES;
+    : isSenseVoice
+      ? LANGUAGES.filter(lang => SENSE_VOICE_LANGUAGE_CODES.has(lang.code))
+      : LANGUAGES;
 
   const handleLanguageChange = async (languageCode: string) => {
     setSaving(true);
@@ -184,18 +190,28 @@ export function LanguageSelection({
 
       <div className="space-y-2">
         <select
-          value={selectedLanguage}
+          value={isSenseVoice && !SENSE_VOICE_LANGUAGE_CODES.has(selectedLanguage) ? 'auto' : selectedLanguage}
           onChange={(e) => handleLanguageChange(e.target.value)}
           disabled={disabled || saving}
           className="w-full px-3 py-2 text-sm bg-white border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500 disabled:bg-gray-50 disabled:text-gray-500"
         >
           {availableLanguages.map((language) => (
             <option key={language.code} value={language.code}>
-              {language.name}
+              {isSenseVoice && language.code === 'auto'
+                ? 'Auto (HK Cantonese / Mandarin / English Code-Switching)'
+                : language.name}
               {language.code !== 'auto' && language.code !== 'auto-translate' && ` (${language.code})`}
             </option>
           ))}
         </select>
+
+        {/* SenseVoice trilingual code-switching guidance */}
+        {isSenseVoice && (
+          <div className="p-2 bg-emerald-50 border border-emerald-200 rounded text-emerald-800">
+            <p className="font-medium">🇭🇰 SenseVoice HK Trilingual Mode</p>
+            <p className="mt-1 text-xs">Keep <strong>Auto</strong> selected for real-time Cantonese (yue), Mandarin (zh), and English (en) code-switching with built-in punctuation (ITN).</p>
+          </div>
+        )}
 
         {/* Parakeet language limitation warning */}
         {isParakeet && (
@@ -210,7 +226,7 @@ export function LanguageSelection({
           <p className="text-gray-600">
             <strong>Current:</strong> {selectedLanguageName}
           </p>
-          {selectedLanguage === 'auto' && (
+          {selectedLanguage === 'auto' && !isSenseVoice && (
             <div className="p-2 bg-yellow-50 border border-yellow-200 rounded text-yellow-800">
               <p className="font-medium">⚠️ Auto Detect may produce incorrect results</p>
               <p className="mt-1">For best accuracy, select your specific language (e.g., English, Spanish, etc.)</p>

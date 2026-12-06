@@ -21,6 +21,8 @@ import {
   SummaryLanguageStorage,
 } from '@/lib/summary-language-preferences';
 import { hasVisibleSummaryContent } from '@/lib/summary-content';
+import { extractPlainTextFromSummary } from '@/lib/tts';
+import { SummaryTtsBar } from './SummaryTtsBar';
 
 interface SummaryPanelProps {
   meeting: {
@@ -278,6 +280,23 @@ export function SummaryPanel({
           )}
         </div>
       </div>
+
+      {hasSummary && !isSummaryLoading && (
+        <SummaryTtsBar
+          contentKey={`${meeting.id}:${summaryLang ?? 'auto'}:${extractPlainTextFromSummary(aiSummary).length}`}
+          getSummaryText={async () => {
+            try {
+              const liveMarkdown = await summaryRef.current?.getMarkdown();
+              if (liveMarkdown && liveMarkdown.trim().length > 0) {
+                return liveMarkdown.trim();
+              }
+            } catch {
+              // Fall back to stored summary structure if editor markdown export fails
+            }
+            return extractPlainTextFromSummary(aiSummary);
+          }}
+        />
+      )}
 
       {isSummaryLoading ? (
         <div className="flex items-center justify-center flex-1">

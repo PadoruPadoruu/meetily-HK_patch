@@ -9,6 +9,8 @@ export interface LanguageOption {
  * `frontend/src-tauri/src/summary/processor.rs`.
  */
 export const LANGUAGE_OPTIONS: LanguageOption[] = [
+  { code: 'zh-hk', label: 'HK Written Chinese (繁體書面語)' },
+  { code: 'yue', label: 'Spoken Cantonese (廣東話口語)' },
   { code: 'en', label: 'English' },
   { code: 'zh', label: 'Chinese' },
   { code: 'zh-tw', label: 'Traditional Chinese' },

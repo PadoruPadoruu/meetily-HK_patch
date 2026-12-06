@@ -106,6 +106,13 @@ silero_rs = { git = "https://github.com/emotechlab/silero-rs", rev = "26a6460", 
 ort = { version = "2.0.0-rc.10" }  # ONNX Runtime for Parakeet models
 thiserror = "2.0.16"                # Error handling for Parakeet
 
+# Hong Kong offline trilingual ASR (SenseVoice), Silero VAD, and VITS TTS
+# Uses shared libraries to prevent ONNX Runtime symbol clashes with `ort`
+# and MSVC CRT mismatches (/MD vs /MT) on Windows x64 while sharing identical
+# model weights and C/ONNX bindings with Android and iOS builds.
+sherpa-onnx = { version = "2.0.3", default-features = false, features = ["shared"] }
+base64 = "0.22"
+
 # Async
 tokio = { version = "1.32.0", features = ["full", "tracing"] }
 tokio-util = "0.7"  # Utilities for tokio including CancellationToken

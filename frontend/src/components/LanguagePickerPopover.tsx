@@ -73,15 +73,46 @@ export function LanguagePickerPopover({
     [recents, filter],
   );
 
+  const hkStylePresets = useMemo(
+    () =>
+      [
+        {
+          code: 'zh-hk',
+          label: 'HK Written Chinese (繁體書面語)',
+          subtitle: 'Formal HK minutes + English technical terms',
+        },
+        {
+          code: 'yue',
+          label: 'Spoken Cantonese (廣東話口語)',
+          subtitle: 'Natural playback with Cantonese VITS voice',
+        },
+        {
+          code: 'en',
+          label: 'English',
+          subtitle: 'Full English executive summary',
+        },
+      ].filter(
+        (preset) =>
+          !filter ||
+          preset.code.toLowerCase().includes(filter) ||
+          preset.label.toLowerCase().includes(filter) ||
+          preset.subtitle.toLowerCase().includes(filter),
+      ),
+    [filter],
+  );
+
   const showAuto = mode === "meeting" && (!filter || "auto".includes(filter));
   const showRecents = mode === "meeting" && recentsResolved.length > 0;
   const hasNoResults =
-    filteredAll.length === 0 && recentsResolved.length === 0 && !showAuto;
+    filteredAll.length === 0 &&
+    recentsResolved.length === 0 &&
+    hkStylePresets.length === 0 &&
+    !showAuto;
 
   return (
     <div
       ref={containerRef}
-      className="w-72 rounded-lg bg-white border border-gray-200 shadow-lg overflow-hidden"
+      className="w-80 rounded-lg bg-white border border-gray-200 shadow-lg overflow-hidden"
       role="dialog"
       aria-label="Pick summary language"
     >
@@ -92,12 +123,38 @@ export function LanguagePickerPopover({
           type="text"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="Search language..."
+          placeholder="Search language or HK style..."
           className="flex-1 text-sm text-gray-900 bg-transparent border-none outline-none placeholder-gray-400"
         />
       </div>
 
       <div className="max-h-80 overflow-y-auto py-1">
+        {hkStylePresets.length > 0 && (
+          <>
+            <div className="px-3 pt-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-blue-600">
+              HK Output Styles
+            </div>
+            {hkStylePresets.map((preset) => (
+              <button
+                key={`hk-style-${preset.code}`}
+                type="button"
+                aria-pressed={value === preset.code}
+                onClick={() => onChange(preset.code)}
+                className={`flex w-full items-center justify-between px-3 py-1.5 text-sm hover:bg-blue-50/60 text-left ${
+                  value === preset.code ? "text-blue-600 font-medium bg-blue-50/40" : "text-gray-800"
+                }`}
+              >
+                <span className="flex flex-col">
+                  <span>{preset.label}</span>
+                  <span className="text-[11px] font-normal text-gray-400">{preset.subtitle}</span>
+                </span>
+                {value === preset.code && <span className="text-blue-600" aria-hidden="true">✓</span>}
+              </button>
+            ))}
+            <div className="my-1 h-px bg-gray-100" />
+          </>
+        )}
+
         {showRecents && (
           <>
             <div className="px-3 pt-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-gray-400">

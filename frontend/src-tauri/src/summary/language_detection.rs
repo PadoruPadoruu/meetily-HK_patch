@@ -38,6 +38,13 @@ pub(crate) fn detect_summary_language(transcript_texts: &[String]) -> SummaryLan
         }
         saw_meaningful_text = true;
 
+        // Detect spoken Hong Kong Cantonese transcripts directly before whatlang
+        // (whatlang classifies Cantonese CJK as generic Mandarin `Cmn`).
+        if crate::tts::contains_cantonese_markers(cleaned) {
+            *weights.entry("zh-hk").or_insert(0) += meaningful_chars;
+            continue;
+        }
+
         let Some(info) = detect(cleaned) else {
             saw_low_confidence = true;
             continue;
@@ -215,5 +222,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn transcript_summary_language_detects_hk_cantonese_as_zh_hk() {
+        let texts = strings(&[
+            "我哋今日開會討論咗下個 sprint 嘅 API deployment 計劃，佢哋話聽日會搞掂晒啲測試。",
+        ]);
+
+        assert_eq!(
+            detect_summary_language(&texts).language,
+            Some("zh-hk".to_string())
+        );
     }
 }

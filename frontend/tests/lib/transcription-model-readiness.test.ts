@@ -22,6 +22,14 @@ describe('transcription model readiness', () => {
     });
   });
 
+  test('uses SenseVoice commands when sherpaSenseVoice is the configured provider', () => {
+    expect(getProviderCommands('sherpaSenseVoice')).toEqual({
+      initialize: 'sherpa_init',
+      hasAvailableModels: 'sherpa_has_available_models',
+      getAvailableModels: 'sherpa_get_available_models',
+    });
+  });
+
   test('does not silently treat an unsupported provider as Parakeet', () => {
     expect(getProviderCommands('deepgram')).toBeNull();
   });

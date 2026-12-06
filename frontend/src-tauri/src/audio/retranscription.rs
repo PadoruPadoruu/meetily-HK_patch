@@ -2,10 +2,14 @@
 
 use crate::audio::decoder::decode_audio_file;
 use crate::audio::vad::get_speech_chunks_with_progress;
-use super::common::{create_transcript_segments, split_segment_at_silence, write_transcripts_json};
+use super::common::{
+    create_transcript_segments, split_segment_at_silence, write_transcripts_json,
+    BatchTranscriptionProvider,
+};
 use super::constants::AUDIO_EXTENSIONS;
-use crate::config::{DEFAULT_WHISPER_MODEL, DEFAULT_PARAKEET_MODEL};
+use crate::config::{DEFAULT_PARAKEET_MODEL, DEFAULT_SHERPA_MODEL, DEFAULT_WHISPER_MODEL};
 use crate::parakeet_engine::ParakeetEngine;
+use crate::sherpa_engine::SherpaSenseVoiceEngine;
 use crate::state::AppState;
 use crate::whisper_engine::WhisperEngine;
 use anyhow::{anyhow, Result};
@@ -102,11 +106,11 @@ pub async fn start_retranscription<R: Runtime>(
     // Reset cancellation flag
     RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
 
-    let use_parakeet = provider.as_deref() == Some("parakeet");
+    let batch_provider = BatchTranscriptionProvider::from_opt(provider.as_deref());
     let result = run_retranscription(app.clone(), meeting_id.clone(), meeting_folder_path, language, model, provider).await;
 
     // Unload the engine after the batch job (success, failure, or cancellation)
-    super::common::unload_engine_after_batch(use_parakeet).await;
+    super::common::unload_engine_after_batch(batch_provider).await;
 
     // Guard will automatically clear flag on drop
     // No need for manual: RETRANSCRIPTION_IN_PROGRESS.store(false, Ordering::SeqCst);
@@ -182,7 +186,7 @@ async fn run_retranscription<R: Runtime>(
     let audio_path = find_audio_file(&folder_path)?;
 
     // Determine which provider to use (default to whisper)
-    let use_parakeet = provider.as_deref() == Some("parakeet");
+    let batch_provider = BatchTranscriptionProvider::from_opt(provider.as_deref());
 
     info!(
         "Starting retranscription for meeting {} with language {:?}, model {:?}, provider {:?}",
@@ -238,26 +242,58 @@ async fn run_retranscription<R: Runtime>(
     // For large files (35+ minutes), VAD processing can take several minutes
     let app_for_vad = app.clone();
     let meeting_id_for_vad = meeting_id.clone();
+    let sherpa_vad_path = if batch_provider == BatchTranscriptionProvider::SherpaSenseVoice {
+        crate::sherpa_engine::commands::get_or_create_engine().silero_vad_path()
+    } else {
+        None
+    };
 
     let speech_segments = tokio::task::spawn_blocking(move || {
-        get_speech_chunks_with_progress(
-            &audio_samples,
-            VAD_REDEMPTION_TIME_MS,
-            |vad_progress, segments_found| {
-                // Map VAD progress (0-100) to overall progress (20-25)
+        if let Some(vad_path) = sherpa_vad_path {
+            info!(
+                "Using sherpa-onnx Silero VAD for retranscription: {}",
+                vad_path.display()
+            );
+            let mut progress_cb = |vad_progress: u32, segments_found: usize| {
                 let overall_progress = 20 + (vad_progress as f32 * 0.05) as u32;
                 emit_progress(
                     &app_for_vad,
                     &meeting_id_for_vad,
                     "vad",
                     overall_progress,
-                    &format!("Detecting speech segments... {}% ({} found)", vad_progress, segments_found),
+                    &format!(
+                        "Detecting speech segments (Silero VAD)... {}% ({} found)",
+                        vad_progress, segments_found
+                    ),
                 );
-
-                // Return false to cancel if cancellation requested
                 !RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst)
-            },
-        )
+            };
+            crate::sherpa_engine::segment_with_silero_vad_file(
+                &vad_path,
+                &audio_samples,
+                VAD_REDEMPTION_TIME_MS as f32 / 1000.0,
+                Some(&mut progress_cb),
+            )
+        } else {
+            get_speech_chunks_with_progress(
+                &audio_samples,
+                VAD_REDEMPTION_TIME_MS,
+                |vad_progress, segments_found| {
+                    // Map VAD progress (0-100) to overall progress (20-25)
+                    let overall_progress = 20 + (vad_progress as f32 * 0.05) as u32;
+                    emit_progress(
+                        &app_for_vad,
+                        &meeting_id_for_vad,
+                        "vad",
+                        overall_progress,
+                        &format!("Detecting speech segments... {}% ({} found)", vad_progress, segments_found),
+                    );
+
+                    // Return false to cancel if cancellation requested
+                    !RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst)
+                },
+            )
+        }
     })
     .await
     .map_err(|e| anyhow!("VAD task panicked: {}", e))?
@@ -300,13 +336,18 @@ async fn run_retranscription<R: Runtime>(
     emit_progress(&app, &meeting_id, "transcribing", 25, "Loading transcription engine...");
 
     // Initialize the appropriate engine once (not per-segment)
-    let whisper_engine = if !use_parakeet {
+    let whisper_engine = if batch_provider == BatchTranscriptionProvider::Whisper {
         Some(get_or_init_whisper(&app, model.as_deref()).await?)
     } else {
         None
     };
-    let parakeet_engine = if use_parakeet {
+    let parakeet_engine = if batch_provider == BatchTranscriptionProvider::Parakeet {
         Some(get_or_init_parakeet(&app, model.as_deref()).await?)
+    } else {
+        None
+    };
+    let sherpa_engine = if batch_provider == BatchTranscriptionProvider::SherpaSenseVoice {
+        Some(get_or_init_sherpa(&app, model.as_deref()).await?)
     } else {
         None
     };
@@ -369,20 +410,31 @@ async fn run_retranscription<R: Runtime>(
         }
 
         // Transcribe this segment
-        let (text, conf) = if use_parakeet {
-            let engine = parakeet_engine.as_ref().unwrap();
-            let text = engine
-                .transcribe_audio(segment.samples.clone())
-                .await
-                .map_err(|e| anyhow!("Parakeet transcription failed on segment {}: {}", i, e))?;
-            (text, 0.9f32)
-        } else {
-            let engine = whisper_engine.as_ref().unwrap();
-            let (text, conf, _) = engine
-                .transcribe_audio_with_confidence(segment.samples.clone(), language.clone())
-                .await
-                .map_err(|e| anyhow!("Whisper transcription failed on segment {}: {}", i, e))?;
-            (text, conf)
+        let (text, conf) = match batch_provider {
+            BatchTranscriptionProvider::Parakeet => {
+                let engine = parakeet_engine.as_ref().unwrap();
+                let text = engine
+                    .transcribe_audio(segment.samples.clone())
+                    .await
+                    .map_err(|e| anyhow!("Parakeet transcription failed on segment {}: {}", i, e))?;
+                (text, 0.9f32)
+            }
+            BatchTranscriptionProvider::SherpaSenseVoice => {
+                let engine = sherpa_engine.as_ref().unwrap();
+                let text = engine
+                    .transcribe_audio(segment.samples.clone(), language.clone())
+                    .await
+                    .map_err(|e| anyhow!("SenseVoice transcription failed on segment {}: {}", i, e))?;
+                (text, 0.9f32)
+            }
+            BatchTranscriptionProvider::Whisper => {
+                let engine = whisper_engine.as_ref().unwrap();
+                let (text, conf, _) = engine
+                    .transcribe_audio_with_confidence(segment.samples.clone(), language.clone())
+                    .await
+                    .map_err(|e| anyhow!("Whisper transcription failed on segment {}: {}", i, e))?;
+                (text, conf)
+            }
         };
 
         // Skip empty transcripts
@@ -677,6 +729,55 @@ async fn get_or_init_parakeet<R: Runtime>(
         }
         None => Err(anyhow!("Parakeet engine not initialized")),
     }
+}
+
+/// Get or initialize the SenseVoice (sherpa-onnx) engine for retranscription
+async fn get_or_init_sherpa<R: Runtime>(
+    app: &AppHandle<R>,
+    requested_model: Option<&str>,
+) -> Result<Arc<SherpaSenseVoiceEngine>> {
+    let engine = crate::sherpa_engine::commands::get_or_create_engine();
+
+    let target_model = match requested_model {
+        Some(model) => model.to_string(),
+        None => {
+            if let Some(app_state) = app.try_state::<AppState>() {
+                let configured: Option<(String, String)> = sqlx::query_as(
+                    "SELECT provider, model FROM transcript_settings WHERE id = '1'",
+                )
+                .fetch_optional(app_state.db_manager.pool())
+                .await
+                .ok()
+                .flatten();
+
+                match configured {
+                    Some((provider, model))
+                        if (provider == "sherpaSenseVoice" || provider == "senseVoice")
+                            && !model.is_empty() =>
+                    {
+                        model
+                    }
+                    _ => DEFAULT_SHERPA_MODEL.to_string(),
+                }
+            } else {
+                DEFAULT_SHERPA_MODEL.to_string()
+            }
+        }
+    };
+
+    let current_model = engine.get_current_model().await;
+    if current_model.as_deref() != Some(target_model.as_str()) {
+        info!(
+            "Loading SenseVoice model '{}' for retranscription (current: {:?})",
+            target_model, current_model
+        );
+        engine
+            .load_model(&target_model)
+            .await
+            .map_err(|e| anyhow!("Failed to load SenseVoice model '{}': {}", target_model, e))?;
+    }
+
+    Ok(engine)
 }
 
 /// Get the configured Parakeet model name from the database

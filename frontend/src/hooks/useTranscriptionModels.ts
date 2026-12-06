@@ -8,7 +8,7 @@ export interface RawModelInfo {
 }
 
 export interface ModelOption {
-  provider: 'whisper' | 'parakeet';
+  provider: 'whisper' | 'parakeet' | 'sherpaSenseVoice';
   name: string;
   displayName: string;
   size_mb: number;
@@ -20,7 +20,7 @@ interface TranscriptModelConfig {
 }
 
 /**
- * Custom hook for fetching and managing transcription models (Whisper and Parakeet).
+ * Custom hook for fetching and managing transcription models (SenseVoice, Whisper, and Parakeet).
  *
  * This hook centralizes the model fetching logic that was previously duplicated
  * in ImportAudioDialog and RetranscribeDialog components.
@@ -44,6 +44,23 @@ export function useTranscriptionModels(transcriptModelConfig: TranscriptModelCon
   const fetchModels = useCallback(async () => {
     setLoadingModels(true);
     const allModels: ModelOption[] = [];
+
+    // Fetch SenseVoice (HK Cantonese / Mandarin / English) models
+    try {
+      await invoke('sherpa_init');
+      const sherpaModels = await invoke<Array<RawModelInfo & { display_name?: string }>>('sherpa_get_available_models');
+      const availableSherpa = sherpaModels
+        .filter((m) => m.status === 'Available')
+        .map((m) => ({
+          provider: 'sherpaSenseVoice' as const,
+          name: m.name,
+          displayName: `🇭🇰 ${m.display_name || `SenseVoice: ${m.name}`}`,
+          size_mb: m.size_mb,
+        }));
+      allModels.push(...availableSherpa);
+    } catch (err) {
+      console.error('Failed to fetch SenseVoice models:', err);
+    }
 
     // Fetch Whisper models
     try {
@@ -87,6 +104,7 @@ export function useTranscriptionModels(transcriptModelConfig: TranscriptModelCon
     // Note: 'localWhisper' in config maps to 'whisper' provider in model list
     const configuredMatch = allModels.find(
       (m) =>
+        (configuredProvider === 'sherpaSenseVoice' && m.provider === 'sherpaSenseVoice' && m.name === configuredModel) ||
         (configuredProvider === 'localWhisper' && m.provider === 'whisper' && m.name === configuredModel) ||
         (configuredProvider === 'parakeet' && m.provider === 'parakeet' && m.name === configuredModel)
     );

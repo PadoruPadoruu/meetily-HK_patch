@@ -3,8 +3,9 @@
 use crate::api::TranscriptSegment;
 use crate::audio::decoder::{decode_audio_file, decode_audio_file_with_progress};
 use crate::audio::vad::get_speech_chunks_with_progress;
-use crate::config::{DEFAULT_WHISPER_MODEL, DEFAULT_PARAKEET_MODEL};
+use crate::config::{DEFAULT_PARAKEET_MODEL, DEFAULT_SHERPA_MODEL, DEFAULT_WHISPER_MODEL};
 use crate::parakeet_engine::ParakeetEngine;
+use crate::sherpa_engine::SherpaSenseVoiceEngine;
 use crate::state::AppState;
 use crate::whisper_engine::WhisperEngine;
 use anyhow::{anyhow, Result};
@@ -18,7 +19,10 @@ use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
 use super::audio_processing::create_meeting_folder;
-use super::common::{create_transcript_segments, split_segment_at_silence, write_transcripts_json};
+use super::common::{
+    create_transcript_segments, split_segment_at_silence, write_transcripts_json,
+    BatchTranscriptionProvider,
+};
 use super::constants::AUDIO_EXTENSIONS;
 use super::recording_preferences::get_default_recordings_folder;
 
@@ -266,7 +270,7 @@ pub async fn start_import<R: Runtime>(
     // Reset cancellation flag
     IMPORT_CANCELLED.store(false, Ordering::SeqCst);
 
-    let use_parakeet = provider.as_deref() == Some("parakeet");
+    let batch_provider = BatchTranscriptionProvider::from_opt(provider.as_deref());
     let result = run_import(
         app.clone(),
         source_path,
@@ -278,7 +282,7 @@ pub async fn start_import<R: Runtime>(
     .await;
 
     // Unload the engine after the batch job (success, failure, or cancellation)
-    super::common::unload_engine_after_batch(use_parakeet).await;
+    super::common::unload_engine_after_batch(batch_provider).await;
 
     // Guard will automatically clear flag on drop
     // No need for manual: IMPORT_IN_PROGRESS.store(false, Ordering::SeqCst);
@@ -330,7 +334,7 @@ async fn run_import<R: Runtime>(
     );
 
     // Determine which provider to use (default to whisper)
-    let use_parakeet = provider.as_deref() == Some("parakeet");
+    let batch_provider = BatchTranscriptionProvider::from_opt(provider.as_deref());
 
     emit_progress(&app, "copying", 5, "Creating meeting folder...");
 
@@ -430,25 +434,53 @@ async fn run_import<R: Runtime>(
 
     // Use VAD to find speech segments
     let app_for_vad = app.clone();
+    let sherpa_vad_path = if batch_provider == BatchTranscriptionProvider::SherpaSenseVoice {
+        crate::sherpa_engine::commands::get_or_create_engine().silero_vad_path()
+    } else {
+        None
+    };
 
     let speech_segments = tokio::task::spawn_blocking(move || {
-        get_speech_chunks_with_progress(
-            &audio_samples,
-            VAD_REDEMPTION_TIME_MS,
-            |vad_progress, segments_found| {
+        if let Some(vad_path) = sherpa_vad_path {
+            info!("Using sherpa-onnx Silero VAD for import: {}", vad_path.display());
+            let mut progress_cb = |vad_progress: u32, segments_found: usize| {
                 let overall_progress = 25 + (vad_progress as f32 * 0.05) as u32;
                 emit_progress(
                     &app_for_vad,
                     "vad",
                     overall_progress,
                     &format!(
-                        "Detecting speech segments... {}% ({} found)",
+                        "Detecting speech segments (Silero VAD)... {}% ({} found)",
                         vad_progress, segments_found
                     ),
                 );
                 !IMPORT_CANCELLED.load(Ordering::SeqCst)
-            },
-        )
+            };
+            crate::sherpa_engine::segment_with_silero_vad_file(
+                &vad_path,
+                &audio_samples,
+                VAD_REDEMPTION_TIME_MS as f32 / 1000.0,
+                Some(&mut progress_cb),
+            )
+        } else {
+            get_speech_chunks_with_progress(
+                &audio_samples,
+                VAD_REDEMPTION_TIME_MS,
+                |vad_progress, segments_found| {
+                    let overall_progress = 25 + (vad_progress as f32 * 0.05) as u32;
+                    emit_progress(
+                        &app_for_vad,
+                        "vad",
+                        overall_progress,
+                        &format!(
+                            "Detecting speech segments... {}% ({} found)",
+                            vad_progress, segments_found
+                        ),
+                    );
+                    !IMPORT_CANCELLED.load(Ordering::SeqCst)
+                },
+            )
+        }
     })
     .await
     .map_err(|e| anyhow!("VAD task panicked: {}", e))?
@@ -509,13 +541,18 @@ async fn run_import<R: Runtime>(
     emit_progress(&app, "transcribing", 30, "Loading transcription engine...");
 
     // Initialize the appropriate engine
-    let whisper_engine = if !use_parakeet && total_segments > 0 {
+    let whisper_engine = if batch_provider == BatchTranscriptionProvider::Whisper && total_segments > 0 {
         Some(get_or_init_whisper(&app, model.as_deref()).await?)
     } else {
         None
     };
-    let parakeet_engine = if use_parakeet && total_segments > 0 {
+    let parakeet_engine = if batch_provider == BatchTranscriptionProvider::Parakeet && total_segments > 0 {
         Some(get_or_init_parakeet(&app, model.as_deref()).await?)
+    } else {
+        None
+    };
+    let sherpa_engine = if batch_provider == BatchTranscriptionProvider::SherpaSenseVoice && total_segments > 0 {
+        Some(get_or_init_sherpa(&app, model.as_deref()).await?)
     } else {
         None
     };
@@ -580,20 +617,31 @@ async fn run_import<R: Runtime>(
         }
 
         // Transcribe
-        let (text, conf) = if use_parakeet {
-            let engine = parakeet_engine.as_ref().unwrap();
-            let text = engine
-                .transcribe_audio(segment.samples.clone())
-                .await
-                .map_err(|e| anyhow!("Parakeet transcription failed on segment {}: {}", i, e))?;
-            (text, 0.9f32)
-        } else {
-            let engine = whisper_engine.as_ref().unwrap();
-            let (text, conf, _) = engine
-                .transcribe_audio_with_confidence(segment.samples.clone(), language.clone())
-                .await
-                .map_err(|e| anyhow!("Whisper transcription failed on segment {}: {}", i, e))?;
-            (text, conf)
+        let (text, conf) = match batch_provider {
+            BatchTranscriptionProvider::Parakeet => {
+                let engine = parakeet_engine.as_ref().unwrap();
+                let text = engine
+                    .transcribe_audio(segment.samples.clone())
+                    .await
+                    .map_err(|e| anyhow!("Parakeet transcription failed on segment {}: {}", i, e))?;
+                (text, 0.9f32)
+            }
+            BatchTranscriptionProvider::SherpaSenseVoice => {
+                let engine = sherpa_engine.as_ref().unwrap();
+                let text = engine
+                    .transcribe_audio(segment.samples.clone(), language.clone())
+                    .await
+                    .map_err(|e| anyhow!("SenseVoice transcription failed on segment {}: {}", i, e))?;
+                (text, 0.9f32)
+            }
+            BatchTranscriptionProvider::Whisper => {
+                let engine = whisper_engine.as_ref().unwrap();
+                let (text, conf, _) = engine
+                    .transcribe_audio_with_confidence(segment.samples.clone(), language.clone())
+                    .await
+                    .map_err(|e| anyhow!("Whisper transcription failed on segment {}: {}", i, e))?;
+                (text, conf)
+            }
         };
 
         let trimmed = text.trim();
@@ -840,6 +888,32 @@ async fn get_or_init_parakeet<R: Runtime>(
     }
 }
 
+/// Get or initialize the SenseVoice (sherpa-onnx) engine
+async fn get_or_init_sherpa<R: Runtime>(
+    app: &AppHandle<R>,
+    requested_model: Option<&str>,
+) -> Result<Arc<SherpaSenseVoiceEngine>> {
+    let engine = crate::sherpa_engine::commands::get_or_create_engine();
+    let target_model = match requested_model {
+        Some(model) => model.to_string(),
+        None => get_configured_model(app, "sherpaSenseVoice").await?,
+    };
+
+    let current_model = engine.get_current_model().await;
+    if current_model.as_deref() != Some(target_model.as_str()) {
+        info!(
+            "Loading SenseVoice model '{}' (current: {:?})",
+            target_model, current_model
+        );
+        engine
+            .load_model(&target_model)
+            .await
+            .map_err(|e| anyhow!("Failed to load SenseVoice model '{}': {}", target_model, e))?;
+    }
+
+    Ok(engine)
+}
+
 /// Get the configured model from database
 async fn get_configured_model<R: Runtime>(app: &AppHandle<R>, provider_type: &str) -> Result<String> {
     let app_state = app
@@ -857,21 +931,23 @@ async fn get_configured_model<R: Runtime>(app: &AppHandle<R>, provider_type: &st
         Some((provider, model)) => {
             if (provider_type == "whisper" && (provider == "localWhisper" || provider == "whisper"))
                 || (provider_type == "parakeet" && provider == "parakeet")
+                || (provider_type == "sherpaSenseVoice"
+                    && (provider == "sherpaSenseVoice" || provider == "senseVoice"))
             {
                 Ok(model)
             } else {
                 // Return default model for the requested type
-                Ok(if provider_type == "parakeet" {
-                    DEFAULT_PARAKEET_MODEL.to_string()
-                } else {
-                    DEFAULT_WHISPER_MODEL.to_string()
+                Ok(match provider_type {
+                    "parakeet" => DEFAULT_PARAKEET_MODEL.to_string(),
+                    "sherpaSenseVoice" => DEFAULT_SHERPA_MODEL.to_string(),
+                    _ => DEFAULT_WHISPER_MODEL.to_string(),
                 })
             }
         }
-        None => Ok(if provider_type == "parakeet" {
-            DEFAULT_PARAKEET_MODEL.to_string()
-        } else {
-            DEFAULT_WHISPER_MODEL.to_string()
+        None => Ok(match provider_type {
+            "parakeet" => DEFAULT_PARAKEET_MODEL.to_string(),
+            "sherpaSenseVoice" => DEFAULT_SHERPA_MODEL.to_string(),
+            _ => DEFAULT_WHISPER_MODEL.to_string(),
         }),
     }
 }

@@ -135,10 +135,31 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) 
                 }
             }
         }
+        "sherpaSenseVoice" | "senseVoice" => {
+            info!("🔍 Validating SenseVoice (HK sherpa-onnx) model...");
+            if let Err(init_error) = crate::sherpa_engine::commands::sherpa_init().await {
+                warn!("❌ Failed to initialize SenseVoice engine: {}", init_error);
+                return Err(format!(
+                    "Failed to initialize SenseVoice speech recognition: {}",
+                    init_error
+                ));
+            }
+
+            match crate::sherpa_engine::commands::sherpa_validate_model_ready_with_config(app).await {
+                Ok(model_name) => {
+                    info!("✅ SenseVoice model validation successful: {} is ready", model_name);
+                    Ok(())
+                }
+                Err(e) => {
+                    warn!("❌ SenseVoice model validation failed: {}", e);
+                    Err(e)
+                }
+            }
+        }
         other => {
             warn!("❌ Unsupported transcription provider for local recording: {}", other);
             Err(format!(
-                "Provider '{}' is not supported for local transcription. Please select 'localWhisper' or 'parakeet'.",
+                "Provider '{}' is not supported for local transcription. Please select 'sherpaSenseVoice', 'parakeet', or 'localWhisper'.",
                 other
             ))
         }
@@ -184,6 +205,14 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
 
     // Initialize the appropriate engine based on provider
     match config.provider.as_str() {
+        "sherpaSenseVoice" | "senseVoice" => {
+            info!("🇭🇰 Initializing SenseVoice (sherpa-onnx) transcription engine");
+            let model_name = crate::sherpa_engine::commands::sherpa_validate_model_ready_with_config(app).await?;
+            let engine = crate::sherpa_engine::commands::get_or_create_engine();
+            info!("✅ SenseVoice model '{}' ready", model_name);
+            let provider = Arc::new(super::sherpa_provider::SherpaSenseVoiceProvider::new(engine));
+            Ok(TranscriptionEngine::Provider(provider))
+        }
         "parakeet" => {
             info!("🦜 Initializing Parakeet transcription engine");
 

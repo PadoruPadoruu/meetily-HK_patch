@@ -19,6 +19,11 @@ const PROVIDER_COMMANDS: Record<string, ProviderCommands> = {
     hasAvailableModels: 'parakeet_has_available_models',
     getAvailableModels: 'parakeet_get_available_models',
   },
+  sherpaSenseVoice: {
+    initialize: 'sherpa_init',
+    hasAvailableModels: 'sherpa_has_available_models',
+    getAvailableModels: 'sherpa_get_available_models',
+  },
 };
 
 export function getProviderCommands(provider: string): ProviderCommands | null {
